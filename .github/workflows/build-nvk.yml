@@ -35,7 +35,7 @@ jobs:
           brew update
           brew install meson ninja pkg-config glslang llvm spirv-llvm-translator cbindgen
           python3 -m venv "$RUNNER_TEMP/pyvenv"
-          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet mako pyyaml
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet mako pyyaml packaging
           rustup target add x86_64-apple-darwin
           if ! command -v bindgen >/dev/null 2>&1; then
             cargo install --locked bindgen-cli

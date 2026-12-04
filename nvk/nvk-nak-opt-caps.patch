@@ -1,6 +1,6 @@
---- a/src/nouveau/compiler/nak_nir.c
-+++ b/src/nouveau/compiler/nak_nir.c
-@@ -218,6 +218,47 @@
+--- a/src/nouveau/compiler/nak_nir.c	2026-12-05 01:49:40
++++ b/src/nouveau/compiler/nak_nir.c	2026-12-05 01:49:50
+@@ -218,8 +218,71 @@
     if (!enabled)
        return false;
     return nir_shader_instructions_pass(nir, nak_cg_u2f_magic_instr, nir_metadata_control_flow, NULL);
@@ -45,10 +45,34 @@
 +      enabled = !(e != NULL && e[0] == '1');
 +   }
 +   return enabled;
++}
++
++static bool
++nak_compute_copy_prop_vars_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_COPY_PROP_VARS");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
  }
  
++static bool
++nak_compute_dead_write_vars_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_DEAD_WRITE_VARS");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
  void
-@@ -230,9 +271,16 @@
+ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+ {
+@@ -230,9 +293,18 @@
        (nir->options->lower_flrp16 ? 16 : 0) |
        (nir->options->lower_flrp32 ? 32 : 0) |
        (nir->options->lower_flrp64 ? 64 : 0);
@@ -57,6 +81,8 @@
 +   const unsigned max_iters = is_compute ? nak_compute_opt_max_iters() : 0;
 +   const bool run_opt_if = !is_compute || nak_compute_opt_if_enabled();
 +   const bool run_gcm = !is_compute || nak_compute_gcm_enabled();
++   const bool run_copy_prop_vars = !is_compute || nak_compute_copy_prop_vars_enabled();
++   const bool run_dead_write_vars = !is_compute || nak_compute_dead_write_vars_enabled();
 +   unsigned iter = 0;
  
     do {
@@ -65,7 +91,22 @@
  
        /* This pass is causing problems with types used by OpenCL :
         *    https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/13955
-@@ -307,16 +355,20 @@
+@@ -257,8 +329,12 @@
+           */
+          LOOP_OPT(nir, nir_opt_find_array_copies);
+       }
+-      LOOP_OPT(nir, nir_opt_copy_prop_vars);
+-      LOOP_OPT(nir, nir_opt_dead_write_vars);
++      if (run_copy_prop_vars) {
++         LOOP_OPT(nir, nir_opt_copy_prop_vars);
++      }
++      if (run_dead_write_vars) {
++         LOOP_OPT(nir, nir_opt_dead_write_vars);
++      }
+       LOOP_OPT(nir, nir_opt_combine_stores, nir_var_all);
+ 
+       LOOP_OPT(nir, nir_lower_alu_width, vectorize_filter_cb, nak);
+@@ -307,16 +383,20 @@
           LOOP_OPT(nir, nir_opt_copy_prop);
           LOOP_OPT(nir, nir_opt_dce);
        }

@@ -1,6 +1,6 @@
 --- a/src/nouveau/compiler/nak_nir.c	2026-12-05 01:49:40
 +++ b/src/nouveau/compiler/nak_nir.c	2026-12-05 01:49:50
-@@ -218,8 +218,71 @@
+@@ -218,8 +218,82 @@
     if (!enabled)
        return false;
     return nir_shader_instructions_pass(nir, nak_cg_u2f_magic_instr, nir_metadata_control_flow, NULL);
@@ -69,10 +69,21 @@
 +   return enabled;
 +}
 +
++static bool
++nak_compute_loop_unroll_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NVMTL_NAK_NO_LOOP_UNROLL");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   return enabled;
++}
++
  void
  nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
  {
-@@ -230,9 +293,18 @@
+@@ -230,9 +304,19 @@
        (nir->options->lower_flrp16 ? 16 : 0) |
        (nir->options->lower_flrp32 ? 32 : 0) |
        (nir->options->lower_flrp64 ? 64 : 0);
@@ -83,6 +94,7 @@
 +   const bool run_gcm = !is_compute || nak_compute_gcm_enabled();
 +   const bool run_copy_prop_vars = !is_compute || nak_compute_copy_prop_vars_enabled();
 +   const bool run_dead_write_vars = !is_compute || nak_compute_dead_write_vars_enabled();
++   const bool run_loop_unroll = !is_compute || nak_compute_loop_unroll_enabled();
 +   unsigned iter = 0;
  
     do {
@@ -91,7 +103,7 @@
  
        /* This pass is causing problems with types used by OpenCL :
         *    https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/13955
-@@ -257,8 +329,12 @@
+@@ -257,8 +341,12 @@
            */
           LOOP_OPT(nir, nir_opt_find_array_copies);
        }
@@ -106,7 +118,7 @@
        LOOP_OPT(nir, nir_opt_combine_stores, nir_var_all);
  
        LOOP_OPT(nir, nir_lower_alu_width, vectorize_filter_cb, nak);
-@@ -307,16 +383,20 @@
+@@ -307,16 +395,20 @@
           LOOP_OPT(nir, nir_opt_copy_prop);
           LOOP_OPT(nir, nir_opt_dce);
        }
@@ -117,7 +129,8 @@
 +                                 nir_opt_if_optimize_phi_true_false);
 +      }
        LOOP_OPT(nir, nir_opt_phi_to_bool);
-       if (nir->options->max_unroll_iterations != 0) {
+-      if (nir->options->max_unroll_iterations != 0) {
++      if (run_loop_unroll && nir->options->max_unroll_iterations != 0) {
           LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_loop_unroll);
        }
        LOOP_OPT(nir, nir_opt_remove_phis);

@@ -150,44 +150,12 @@
     OPT(nir, nir_lower_undef_to_zero, NULL);
  
     OPT(nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
---- a/src/nouveau/compiler/nak/from_nir.rs
-+++ b/src/nouveau/compiler/nak/from_nir.rs
-@@ -482,7 +482,15 @@
-             }
-             let bits =
-                 usize::from(def.bit_size) * usize::from(def.num_components);
--            assert!(vec.len() == bits.div_ceil(32));
-+            assert!(
-+                vec.len() == bits.div_ceil(32),
-+                "set_ssa len mismatch: def.index={}, bit_size={}, num_components={}, vec.len()={}, expected={}",
-+                def.index,
-+                def.bit_size,
-+                def.num_components,
-+                vec.len(),
-+                bits.div_ceil(32),
-+            );
-         }
-         self.ssa_map
-             .entry(def.index)
-@@ -1867,6 +1875,21 @@
-             }
-             _ => panic!("Unsupported ALU instruction: {}", alu.info().name()),
-         };
-+        if alu.def.bit_size != 1 {
-+            let bits = usize::from(alu.def.bit_size)
-+                * usize::from(alu.def.num_components);
-+            if (*dst).len() != bits.div_ceil(32) {
-+                panic!(
-+                    "parse_alu dst len mismatch: op={} ({}), bit_size={}, num_components={}, dst_len={}, expected={}",
-+                    alu.op,
-+                    alu.info().name(),
-+                    alu.def.bit_size,
-+                    alu.def.num_components,
-+                    (*dst).len(),
-+                    bits.div_ceil(32),
-+                );
-+            }
-+        }
-         self.set_dst(&alu.def, dst);
-     }
+@@ -3042,6 +3142,8 @@
+       if (licm && OPT(nir, nir_opt_licm, NULL))   /* 26.3: NULL filter = the old behaviour */
+          nak_optimize_nir(nir, nak);
+    }
++
++   OPT(nir, nir_lower_int64);
  
+    do {
+       progress = false;

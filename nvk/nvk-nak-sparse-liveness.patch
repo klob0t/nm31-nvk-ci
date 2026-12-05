@@ -1,0 +1,248 @@
+diff --git a/src/nouveau/compiler/nak/liveness.rs b/src/nouveau/compiler/nak/liveness.rs
+index de87d99..6f1c51b 100644
+--- a/src/nouveau/compiler/nak/liveness.rs
++++ b/src/nouveau/compiler/nak/liveness.rs
+@@ -3,9 +3,9 @@
+ 
+ use crate::ir::*;
+ 
+-use compiler::bitset::BitSet;
+ use compiler::dataflow::BackwardDataflow;
+ use rustc_hash::{FxHashMap, FxHashSet};
++use std::cell::Cell;
+ use std::cmp::{max, min, Ord, Ordering};
+ 
+ #[derive(Clone, Default)]
+@@ -233,13 +233,149 @@ pub trait Liveness {
+     }
+ }
+ 
++#[derive(Default)]
++struct SparseSSASet(Vec<u32>);
++
++impl SparseSSASet {
++    fn from_unsorted(mut v: Vec<u32>) -> Self {
++        v.sort_unstable();
++        v.dedup();
++        Self(v)
++    }
++
++    fn contains(&self, ssa: SSAValue) -> bool {
++        self.0.binary_search(&ssa.idx()).is_ok()
++    }
++
++    fn union_with_diff(
++        &mut self,
++        live_out: &Self,
++        uses: &Self,
++        defs: &Self,
++        scratch: &mut Vec<u32>,
++    ) -> bool {
++        scratch.clear();
++        let a = &live_out.0;
++        let b = &uses.0;
++        let d = &defs.0;
++        let (mut ia, mut ib, mut id) = (0, 0, 0);
++
++        while ia < a.len() || ib < b.len() {
++            let val = match (a.get(ia), b.get(ib)) {
++                (Some(&va), Some(&vb)) => match va.cmp(&vb) {
++                    Ordering::Less => {
++                        ia += 1;
++                        va
++                    }
++                    Ordering::Greater => {
++                        ib += 1;
++                        vb
++                    }
++                    Ordering::Equal => {
++                        ia += 1;
++                        ib += 1;
++                        va
++                    }
++                },
++                (Some(&va), None) => {
++                    ia += 1;
++                    va
++                }
++                (None, Some(&vb)) => {
++                    ib += 1;
++                    vb
++                }
++                (None, None) => unreachable!(),
++            };
++
++            while id < d.len() && d[id] < val {
++                id += 1;
++            }
++            if id < d.len() && d[id] == val {
++                id += 1;
++            } else {
++                scratch.push(val);
++            }
++        }
++
++        if self.0.is_empty() {
++            if scratch.is_empty() {
++                return false;
++            }
++            std::mem::swap(&mut self.0, scratch);
++            return true;
++        }
++
++        if self.0 == *scratch {
++            return false;
++        }
++
++        let old_len = self.0.len();
++        let mut merged = Vec::with_capacity(old_len.max(scratch.len()));
++        let (mut is, mut it) = (0, 0);
++        while is < self.0.len() && it < scratch.len() {
++            match self.0[is].cmp(&scratch[it]) {
++                Ordering::Less => {
++                    merged.push(self.0[is]);
++                    is += 1;
++                }
++                Ordering::Greater => {
++                    merged.push(scratch[it]);
++                    it += 1;
++                }
++                Ordering::Equal => {
++                    merged.push(self.0[is]);
++                    is += 1;
++                    it += 1;
++                }
++            }
++        }
++        merged.extend_from_slice(&self.0[is..]);
++        merged.extend_from_slice(&scratch[it..]);
++        let changed = merged.len() != old_len;
++        self.0 = merged;
++        changed
++    }
++
++    fn union_assign(&mut self, other: &Self, scratch: &mut Vec<u32>) {
++        if other.0.is_empty() || self.0 == other.0 {
++            return;
++        }
++        if self.0.is_empty() {
++            self.0.extend_from_slice(&other.0);
++            return;
++        }
++        scratch.clear();
++        scratch.reserve(self.0.len().max(other.0.len()));
++        let (mut ia, mut ib) = (0, 0);
++        while ia < self.0.len() && ib < other.0.len() {
++            match self.0[ia].cmp(&other.0[ib]) {
++                Ordering::Less => {
++                    scratch.push(self.0[ia]);
++                    ia += 1;
++                }
++                Ordering::Greater => {
++                    scratch.push(other.0[ib]);
++                    ib += 1;
++                }
++                Ordering::Equal => {
++                    scratch.push(self.0[ia]);
++                    ia += 1;
++                    ib += 1;
++                }
++            }
++        }
++        scratch.extend_from_slice(&self.0[ia..]);
++        scratch.extend_from_slice(&other.0[ib..]);
++        std::mem::swap(&mut self.0, scratch);
++    }
++}
++
+ #[derive(Default)]
+ pub struct SimpleBlockLiveness {
+-    defs: BitSet<SSAValue>,
+-    uses: BitSet<SSAValue>,
+     last_use: FxHashMap<SSAValue, usize>,
+-    live_in: BitSet<SSAValue>,
+-    live_out: BitSet<SSAValue>,
++    live_in: SparseSSASet,
++    live_out: SparseSSASet,
+ }
+ 
+ impl SimpleBlockLiveness {
+@@ -247,12 +383,7 @@ impl SimpleBlockLiveness {
+         Default::default()
+     }
+ 
+-    fn add_def(&mut self, ssa: SSAValue) {
+-        self.defs.insert(ssa);
+-    }
+-
+     fn add_use(&mut self, ssa: SSAValue, ip: usize) {
+-        self.uses.insert(ssa);
+         self.last_use.insert(ssa, ip);
+     }
+ }
+@@ -286,42 +417,56 @@ impl SimpleLiveness {
+     pub fn for_function(func: &Function) -> SimpleLiveness {
+         let mut l = SimpleLiveness {
+             ssa_block_ip: Default::default(),
+-            blocks: Vec::new(),
++            blocks: Vec::with_capacity(func.blocks.len()),
+         };
++        let mut block_defs_uses: Vec<(SparseSSASet, SparseSSASet)> =
++            Vec::with_capacity(func.blocks.len());
+ 
+         for (bi, b) in func.blocks.iter().enumerate() {
+             let mut bl = SimpleBlockLiveness::new();
++            let mut defs = Vec::new();
++            let mut uses = Vec::new();
+ 
+             for (ip, instr) in b.instrs.iter().enumerate() {
+                 instr.for_each_ssa_use(|ssa| {
++                    uses.push(ssa.idx());
+                     bl.add_use(*ssa, ip);
+                 });
+                 instr.for_each_ssa_def(|ssa| {
+                     l.ssa_block_ip.insert(*ssa, (bi, ip));
+-                    bl.add_def(*ssa);
++                    defs.push(ssa.idx());
+                 });
+             }
+ 
+             l.blocks.push(bl);
++            block_defs_uses.push((
++                SparseSSASet::from_unsorted(defs),
++                SparseSSASet::from_unsorted(uses),
++            ));
+         }
+         assert!(l.blocks.len() == func.blocks.len());
+ 
+-        let mut live_in: Vec<BitSet<SSAValue>> =
++        let mut live_in: Vec<SparseSSASet> =
+             (0..func.blocks.len()).map(|_| Default::default()).collect();
+-        let mut live_out: Vec<BitSet<SSAValue>> =
++        let mut live_out: Vec<SparseSSASet> =
+             (0..func.blocks.len()).map(|_| Default::default()).collect();
++        let scratch_cell = Cell::new(Vec::new());
+         BackwardDataflow {
+             cfg: &func.blocks,
+             block_in: &mut live_in[..],
+             block_out: &mut live_out[..],
+             transfer: |block_idx, _, live_in, live_out| {
+-                let bl = &l.blocks[block_idx];
+-                live_in.union_with(
+-                    (live_out.s(..) | bl.uses.s(..)) - bl.defs.s(..),
+-                )
++                let (defs, uses) = &block_defs_uses[block_idx];
++                let mut scratch = scratch_cell.take();
++                let changed =
++                    live_in.union_with_diff(live_out, uses, defs, &mut scratch);
++                scratch_cell.set(scratch);
++                changed
+             },
+             join: |live_out, succ_live_in| {
+-                *live_out |= succ_live_in.s(..);
++                let mut scratch = scratch_cell.take();
++                live_out.union_assign(succ_live_in, &mut scratch);
++                scratch_cell.set(scratch);
+             },
+         }
+         .solve();

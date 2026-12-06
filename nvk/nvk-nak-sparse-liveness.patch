@@ -1,5 +1,5 @@
 diff --git a/src/nouveau/compiler/nak/liveness.rs b/src/nouveau/compiler/nak/liveness.rs
-index de87d99..7219340 100644
+index de87d99..af95a69 100644
 --- a/src/nouveau/compiler/nak/liveness.rs
 +++ b/src/nouveau/compiler/nak/liveness.rs
 @@ -3,9 +3,9 @@
@@ -478,8 +478,8 @@ index de87d99..7219340 100644
 -            ssa_map: Default::default(),
 +    fn from_raw(
 +        num_instrs: usize,
-+        mut raw_uses: Vec<(SSAValue, usize)>,
-+        mut raw_defs: Vec<SSAValue>,
++        raw_uses: &mut Vec<(SSAValue, usize)>,
++        raw_defs: &mut Vec<SSAValue>,
 +    ) -> Self {
 +        raw_uses.sort_unstable_by_key(|&(ssa, ip)| (ssa.idx(), ip));
 +        raw_defs.sort_unstable_by_key(|ssa| ssa.idx());
@@ -658,7 +658,7 @@ index de87d99..7219340 100644
      }
  }
  
-@@ -531,64 +820,169 @@ impl NextUseLiveness {
+@@ -531,64 +820,203 @@ impl NextUseLiveness {
          func: &Function,
          files: &RegFileSet,
      ) -> NextUseLiveness {
@@ -691,8 +691,8 @@ index de87d99..7219340 100644
 -            blocks.push(bl);
 +            blocks.push(NextUseBlockLiveness::from_raw(
 +                b.instrs.len(),
-+                std::mem::take(&mut raw_uses),
-+                std::mem::take(&mut raw_defs),
++                &mut raw_uses,
++                &mut raw_defs,
 +            ));
          }
  
@@ -717,6 +717,9 @@ index de87d99..7219340 100644
                  let mut changed = false;
 +                let mut scratch_new = scratch_new_cell.take();
 +                scratch_new.clear();
++                if scratch_new.capacity() < live_out.len() {
++                    scratch_new = Vec::with_capacity(live_out.len());
++                }
 +
 +                let mut ie = 0;
 +                for &(ssa, first_use_ip) in live_out.iter() {
@@ -753,7 +756,10 @@ index de87d99..7219340 100644
 +                if !scratch_new.is_empty() {
 +                    let mut merged = scratch_entries_cell.take();
 +                    merged.clear();
-+                    merged.reserve(live_in.entries.len() + scratch_new.len());
++                    let needed = live_in.entries.len() + scratch_new.len();
++                    if merged.capacity() < needed {
++                        merged = Vec::with_capacity(needed);
++                    }
 +                    let (mut a, mut b) = (0, 0);
 +                    while a < live_in.entries.len() && b < scratch_new.len() {
 +                        if live_in.entries[a].ssa.idx()
@@ -768,7 +774,12 @@ index de87d99..7219340 100644
 +                    }
 +                    merged.extend_from_slice(&live_in.entries[a..]);
 +                    merged.extend_from_slice(&scratch_new[b..]);
-+                    std::mem::swap(&mut live_in.entries, &mut merged);
++                    if live_in.entries.capacity() < merged.len() {
++                        live_in.entries = merged.clone();
++                    } else {
++                        live_in.entries.clear();
++                        live_in.entries.extend_from_slice(&merged);
++                    }
 +                    scratch_entries_cell.set(merged);
                  }
 +                scratch_new_cell.set(scratch_new);
@@ -778,13 +789,17 @@ index de87d99..7219340 100644
 -                if live_out.capacity() == 0 {
 -                    live_out.reserve(succ_live_in.ssa_map.len());
 +                if live_out.is_empty() {
++                    live_out.reserve(succ_live_in.entries.len());
 +                    for eb in &succ_live_in.entries {
 +                        if !eb.defined {
-+                            if let Some(ub) =
-+                                eb.first_use(&succ_live_in.uses_arena)
-+                            {
-+                                live_out.push((eb.ssa, ub));
-+                            }
++                            let ub = if eb.uses_start < eb.uses_end {
++                                succ_live_in.uses_arena[eb.uses_start as usize]
++                            } else if eb.succ_use != usize::MAX {
++                                eb.succ_use
++                            } else {
++                                continue;
++                            };
++                            live_out.push((eb.ssa, ub));
 +                        }
 +                    }
 +                    return;
@@ -792,63 +807,78 @@ index de87d99..7219340 100644
  
 -                for (&ssa, entry) in succ_live_in.ssa_map.iter() {
 -                    if entry.defined {
--                        continue;
 +                let mut scratch = scratch_out_cell.take();
 +                scratch.clear();
-+                scratch.reserve(live_out.len().max(succ_live_in.entries.len()));
++                let needed = live_out.len() + succ_live_in.entries.len();
++                if scratch.capacity() < needed {
++                    scratch = Vec::with_capacity(needed);
++                }
 +
-+                let mut ia = 0;
-+                let mut ib = 0;
-+                let b_entries = &succ_live_in.entries;
-+                while ia < live_out.len() || ib < b_entries.len() {
-+                    while ib < b_entries.len()
-+                        && (b_entries[ib].defined || !b_entries[ib].has_uses())
-+                    {
++                let a = live_out.as_slice();
++                let b = &succ_live_in.entries;
++                let (mut ia, mut ib) = (0, 0);
++                while ia < a.len() && ib < b.len() {
++                    let eb = &b[ib];
++                    if eb.defined {
 +                        ib += 1;
-+                    }
-+                    match (live_out.get(ia), b_entries.get(ib)) {
-+                        (Some(&(sa, ua)), Some(eb)) => {
-+                            let ub =
-+                                eb.first_use(&succ_live_in.uses_arena).unwrap();
-+                            match sa.idx().cmp(&eb.ssa.idx()) {
-+                                Ordering::Less => {
-+                                    scratch.push((sa, ua));
-+                                    ia += 1;
-+                                }
-+                                Ordering::Greater => {
-+                                    scratch.push((eb.ssa, ub));
-+                                    ib += 1;
-+                                }
-+                                Ordering::Equal => {
-+                                    scratch.push((sa, min(ua, ub)));
-+                                    ia += 1;
-+                                    ib += 1;
-+                                }
-+                            }
-+                        }
-+                        (Some(&(sa, ua)), None) => {
-+                            scratch.push((sa, ua));
-+                            ia += 1;
-+                        }
-+                        (None, Some(eb)) => {
-+                            let ub =
-+                                eb.first_use(&succ_live_in.uses_arena).unwrap();
-+                            scratch.push((eb.ssa, ub));
-+                            ib += 1;
-+                        }
-+                        (None, None) => break,
+                         continue;
                      }
 -
 -                    let Some(&first_use_ip) = entry.uses.first() else {
--                        continue;
--                    };
--
++                    let ub = if eb.uses_start < eb.uses_end {
++                        succ_live_in.uses_arena[eb.uses_start as usize]
++                    } else if eb.succ_use != usize::MAX {
++                        eb.succ_use
++                    } else {
++                        ib += 1;
+                         continue;
+                     };
++                    let (sa, ua) = a[ia];
++                    match sa.idx().cmp(&eb.ssa.idx()) {
++                        Ordering::Less => {
++                            scratch.push((sa, ua));
++                            ia += 1;
++                        }
++                        Ordering::Greater => {
++                            scratch.push((eb.ssa, ub));
++                            ib += 1;
++                        }
++                        Ordering::Equal => {
++                            scratch.push((sa, min(ua, ub)));
++                            ia += 1;
++                            ib += 1;
++                        }
++                    }
++                }
++                if ia < a.len() {
++                    scratch.extend_from_slice(&a[ia..]);
++                }
++                while ib < b.len() {
++                    let eb = &b[ib];
++                    ib += 1;
++                    if eb.defined {
++                        continue;
++                    }
++                    let ub = if eb.uses_start < eb.uses_end {
++                        succ_live_in.uses_arena[eb.uses_start as usize]
++                    } else if eb.succ_use != usize::MAX {
++                        eb.succ_use
++                    } else {
++                        continue;
++                    };
++                    scratch.push((eb.ssa, ub));
++                }
+ 
 -                    live_out
 -                        .entry(ssa)
 -                        .and_modify(|val| *val = min(*val, first_use_ip))
 -                        .or_insert(first_use_ip);
++                if live_out.capacity() < scratch.len() {
++                    *live_out = scratch.clone();
++                } else if scratch != *live_out {
++                    live_out.clear();
++                    live_out.extend_from_slice(&scratch);
                  }
-+                std::mem::swap(live_out, &mut scratch);
 +                scratch_out_cell.set(scratch);
              },
          }

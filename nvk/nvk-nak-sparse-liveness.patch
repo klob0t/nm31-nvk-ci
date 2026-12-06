@@ -1,5 +1,5 @@
 diff --git a/src/nouveau/compiler/nak/liveness.rs b/src/nouveau/compiler/nak/liveness.rs
-index de87d99..af95a69 100644
+index de87d99..3452afb 100644
 --- a/src/nouveau/compiler/nak/liveness.rs
 +++ b/src/nouveau/compiler/nak/liveness.rs
 @@ -3,9 +3,9 @@
@@ -8,7 +8,8 @@ index de87d99..af95a69 100644
  
 -use compiler::bitset::BitSet;
  use compiler::dataflow::BackwardDataflow;
- use rustc_hash::{FxHashMap, FxHashSet};
+-use rustc_hash::{FxHashMap, FxHashSet};
++use rustc_hash::FxHashSet;
 +use std::cell::Cell;
  use std::cmp::{max, min, Ord, Ordering};
  
@@ -153,7 +154,7 @@ index de87d99..af95a69 100644
                      if bl.is_live_in(ssa) {
                          live.insert(*ssa);
                      }
-@@ -226,20 +337,156 @@ pub trait Liveness {
+@@ -226,43 +337,191 @@ pub trait Liveness {
              }
  
              assert!(block_live_out.len() == bb_idx);
@@ -165,18 +166,39 @@ index de87d99..af95a69 100644
      }
  }
  
-+#[derive(Default)]
-+struct SparseSSASet(Vec<u32>);
++#[derive(Default, Clone, PartialEq, Eq)]
++struct SparseSSASet(Vec<(u32, u64)>);
 +
 +impl SparseSSASet {
 +    fn from_unsorted(mut v: Vec<u32>) -> Self {
++        if v.is_empty() {
++            return Self(Vec::new());
++        }
 +        v.sort_unstable();
-+        v.dedup();
-+        Self(v)
++        let mut out: Vec<(u32, u64)> = Vec::new();
++        for idx in v {
++            let w = idx >> 6;
++            let bit = 1_u64 << (idx & 63);
++            if let Some(last) = out.last_mut() {
++                if last.0 == w {
++                    last.1 |= bit;
++                    continue;
++                }
++            }
++            out.push((w, bit));
++        }
++        Self(out)
 +    }
 +
 +    fn contains(&self, ssa: SSAValue) -> bool {
-+        self.0.binary_search(&ssa.idx()).is_ok()
++        let idx = ssa.idx();
++        let w = idx >> 6;
++        let bit = 1_u64 << (idx & 63);
++        if let Ok(i) = self.0.binary_search_by_key(&w, |&(word, _)| word) {
++            (self.0[i].1 & bit) != 0
++        } else {
++            false
++        }
 +    }
 +
 +    fn union_with_diff(
@@ -184,7 +206,7 @@ index de87d99..af95a69 100644
 +        live_out: &Self,
 +        uses: &Self,
 +        defs: &Self,
-+        scratch: &mut Vec<u32>,
++        scratch: &mut Vec<(u32, u64)>,
 +    ) -> bool {
 +        scratch.clear();
 +        let a = &live_out.0;
@@ -193,40 +215,30 @@ index de87d99..af95a69 100644
 +        let (mut ia, mut ib, mut id) = (0, 0, 0);
 +
 +        while ia < a.len() || ib < b.len() {
-+            let val = match (a.get(ia), b.get(ib)) {
-+                (Some(&va), Some(&vb)) => match va.cmp(&vb) {
-+                    Ordering::Less => {
-+                        ia += 1;
-+                        va
-+                    }
-+                    Ordering::Greater => {
-+                        ib += 1;
-+                        vb
-+                    }
-+                    Ordering::Equal => {
-+                        ia += 1;
-+                        ib += 1;
-+                        va
-+                    }
-+                },
-+                (Some(&va), None) => {
-+                    ia += 1;
-+                    va
-+                }
-+                (None, Some(&vb)) => {
-+                    ib += 1;
-+                    vb
-+                }
-+                (None, None) => unreachable!(),
++            let (w, mut mask) = if ia < a.len() && (ib == b.len() || a[ia].0 < b[ib].0) {
++                let e = a[ia];
++                ia += 1;
++                e
++            } else if ib < b.len() && (ia == a.len() || b[ib].0 < a[ia].0) {
++                let e = b[ib];
++                ib += 1;
++                e
++            } else {
++                let e = (a[ia].0, a[ia].1 | b[ib].1);
++                ia += 1;
++                ib += 1;
++                e
 +            };
 +
-+            while id < d.len() && d[id] < val {
++            while id < d.len() && d[id].0 < w {
 +                id += 1;
 +            }
-+            if id < d.len() && d[id] == val {
++            if id < d.len() && d[id].0 == w {
++                mask &= !d[id].1;
 +                id += 1;
-+            } else {
-+                scratch.push(val);
++            }
++            if mask != 0 {
++                scratch.push((w, mask));
 +            }
 +        }
 +
@@ -238,38 +250,45 @@ index de87d99..af95a69 100644
 +            return true;
 +        }
 +
-+        if self.0 == *scratch {
++        if scratch.is_empty() || self.0 == *scratch {
 +            return false;
 +        }
 +
-+        let old_len = self.0.len();
-+        let mut merged = Vec::with_capacity(old_len.max(scratch.len()));
++        let mut changed = false;
++        let mut merged = Vec::with_capacity(self.0.len().max(scratch.len()));
 +        let (mut is, mut it) = (0, 0);
 +        while is < self.0.len() && it < scratch.len() {
-+            match self.0[is].cmp(&scratch[it]) {
++            match self.0[is].0.cmp(&scratch[it].0) {
 +                Ordering::Less => {
 +                    merged.push(self.0[is]);
 +                    is += 1;
 +                }
 +                Ordering::Greater => {
 +                    merged.push(scratch[it]);
++                    changed = true;
 +                    it += 1;
 +                }
 +                Ordering::Equal => {
-+                    merged.push(self.0[is]);
++                    let m = self.0[is].1 | scratch[it].1;
++                    if m != self.0[is].1 {
++                        changed = true;
++                    }
++                    merged.push((self.0[is].0, m));
 +                    is += 1;
 +                    it += 1;
 +                }
 +            }
 +        }
 +        merged.extend_from_slice(&self.0[is..]);
-+        merged.extend_from_slice(&scratch[it..]);
-+        let changed = merged.len() != old_len;
++        if it < scratch.len() {
++            changed = true;
++            merged.extend_from_slice(&scratch[it..]);
++        }
 +        self.0 = merged;
 +        changed
 +    }
 +
-+    fn union_assign(&mut self, other: &Self, scratch: &mut Vec<u32>) {
++    fn union_assign(&mut self, other: &Self, scratch: &mut Vec<(u32, u64)>) {
 +        if other.0.is_empty() || self.0 == other.0 {
 +            return;
 +        }
@@ -281,7 +300,7 @@ index de87d99..af95a69 100644
 +        scratch.reserve(self.0.len().max(other.0.len()));
 +        let (mut ia, mut ib) = (0, 0);
 +        while ia < self.0.len() && ib < other.0.len() {
-+            match self.0[ia].cmp(&other.0[ib]) {
++            match self.0[ia].0.cmp(&other.0[ib].0) {
 +                Ordering::Less => {
 +                    scratch.push(self.0[ia]);
 +                    ia += 1;
@@ -291,7 +310,7 @@ index de87d99..af95a69 100644
 +                    ib += 1;
 +                }
 +                Ordering::Equal => {
-+                    scratch.push(self.0[ia]);
++                    scratch.push((self.0[ia].0, self.0[ia].1 | other.0[ib].1));
 +                    ia += 1;
 +                    ib += 1;
 +                }
@@ -307,32 +326,58 @@ index de87d99..af95a69 100644
  pub struct SimpleBlockLiveness {
 -    defs: BitSet<SSAValue>,
 -    uses: BitSet<SSAValue>,
-     last_use: FxHashMap<SSAValue, usize>,
+-    last_use: FxHashMap<SSAValue, usize>,
 -    live_in: BitSet<SSAValue>,
 -    live_out: BitSet<SSAValue>,
++    last_use: Vec<(u32, u32)>,
 +    live_in: SparseSSASet,
 +    live_out: SparseSSASet,
  }
  
  impl SimpleBlockLiveness {
-@@ -247,12 +494,7 @@ impl SimpleBlockLiveness {
+     fn new() -> Self {
          Default::default()
      }
- 
+-
 -    fn add_def(&mut self, ssa: SSAValue) {
 -        self.defs.insert(ssa);
 -    }
 -
-     fn add_use(&mut self, ssa: SSAValue, ip: usize) {
+-    fn add_use(&mut self, ssa: SSAValue, ip: usize) {
 -        self.uses.insert(ssa);
-         self.last_use.insert(ssa, ip);
-     }
+-        self.last_use.insert(ssa, ip);
+-    }
  }
-@@ -286,42 +528,56 @@ impl SimpleLiveness {
+ 
+ impl BlockLiveness for SimpleBlockLiveness {
+     fn is_live_after_ip(&self, val: &SSAValue, ip: usize) -> bool {
+         if self.live_out.contains(*val) {
+             true
+-        } else if let Some(last_use_ip) = self.last_use.get(val) {
+-            *last_use_ip > ip
++        } else if let Ok(i) = self
++            .last_use
++            .binary_search_by_key(&val.idx(), |&(idx, _)| idx)
++        {
++            (self.last_use[i].1 as usize) > ip
+         } else {
+             false
+         }
+@@ -278,50 +537,69 @@ impl BlockLiveness for SimpleBlockLiveness {
+ }
+ 
+ pub struct SimpleLiveness {
+-    ssa_block_ip: FxHashMap<SSAValue, (usize, usize)>,
++    ssa_block_ip: Vec<(u32, u32)>,
+     blocks: Vec<SimpleBlockLiveness>,
+ }
+ 
+ impl SimpleLiveness {
      pub fn for_function(func: &Function) -> SimpleLiveness {
          let mut l = SimpleLiveness {
-             ssa_block_ip: Default::default(),
+-            ssa_block_ip: Default::default(),
 -            blocks: Vec::new(),
++            ssa_block_ip: vec![(u32::MAX, u32::MAX); func.ssa_alloc.max_idx() as usize],
 +            blocks: Vec::with_capacity(func.blocks.len()),
          };
 +        let mut block_defs_uses: Vec<(SparseSSASet, SparseSSASet)> =
@@ -342,19 +387,26 @@ index de87d99..af95a69 100644
              let mut bl = SimpleBlockLiveness::new();
 +            let mut defs = Vec::new();
 +            let mut uses = Vec::new();
++            let mut last_use_raw: Vec<(u32, u32)> = Vec::new();
  
              for (ip, instr) in b.instrs.iter().enumerate() {
                  instr.for_each_ssa_use(|ssa| {
+-                    bl.add_use(*ssa, ip);
 +                    uses.push(ssa.idx());
-                     bl.add_use(*ssa, ip);
++                    last_use_raw.push((ssa.idx(), ip as u32));
                  });
                  instr.for_each_ssa_def(|ssa| {
-                     l.ssa_block_ip.insert(*ssa, (bi, ip));
+-                    l.ssa_block_ip.insert(*ssa, (bi, ip));
 -                    bl.add_def(*ssa);
++                    l.ssa_block_ip[ssa.idx() as usize] = (bi as u32, ip as u32);
 +                    defs.push(ssa.idx());
                  });
              }
  
++            last_use_raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
++            last_use_raw.dedup_by_key(|x| x.0);
++            bl.last_use = last_use_raw;
++
              l.blocks.push(bl);
 +            block_defs_uses.push((
 +                SparseSSASet::from_unsorted(defs),
@@ -394,7 +446,18 @@ index de87d99..af95a69 100644
              },
          }
          .solve();
-@@ -365,82 +621,133 @@ impl Liveness for SimpleLiveness {
+@@ -342,7 +620,9 @@ impl SimpleLiveness {
+ 
+ impl SimpleLiveness {
+     pub fn def_block_ip(&self, ssa: &SSAValue) -> (usize, usize) {
+-        *self.ssa_block_ip.get(ssa).unwrap()
++        let (b, ip) = self.ssa_block_ip[ssa.idx() as usize];
++        debug_assert_ne!(b, u32::MAX);
++        (b as usize, ip as usize)
+     }
+ 
+     pub fn interferes(&self, a: &SSAValue, b: &SSAValue) -> bool {
+@@ -365,82 +645,133 @@ impl Liveness for SimpleLiveness {
      }
  }
  
@@ -579,7 +642,7 @@ index de87d99..af95a69 100644
              }
          })
      }
-@@ -452,11 +759,8 @@ impl NextUseBlockLiveness {
+@@ -452,11 +783,8 @@ impl NextUseBlockLiveness {
      /// this block.  If @val is not used in this block and is not live-out, None
      /// is returned.
      pub fn first_use(&self, val: &SSAValue) -> Option<usize> {
@@ -593,7 +656,7 @@ index de87d99..af95a69 100644
      }
  
      /// Returns the IP of the first use of @val which is greater than or equal
-@@ -469,13 +773,14 @@ impl NextUseBlockLiveness {
+@@ -469,13 +797,14 @@ impl NextUseBlockLiveness {
          val: &SSAValue,
          ip: usize,
      ) -> Option<usize> {
@@ -615,7 +678,7 @@ index de87d99..af95a69 100644
          } else {
              None
          }
-@@ -484,35 +789,19 @@ impl NextUseBlockLiveness {
+@@ -484,35 +813,19 @@ impl NextUseBlockLiveness {
  
  impl BlockLiveness for NextUseBlockLiveness {
      fn is_live_after_ip(&self, val: &SSAValue, ip: usize) -> bool {
@@ -658,7 +721,7 @@ index de87d99..af95a69 100644
      }
  }
  
-@@ -531,64 +820,203 @@ impl NextUseLiveness {
+@@ -531,64 +844,203 @@ impl NextUseLiveness {
          func: &Function,
          files: &RegFileSet,
      ) -> NextUseLiveness {

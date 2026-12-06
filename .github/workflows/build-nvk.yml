@@ -6,7 +6,7 @@ on:
       extra_patches:
         description: "Space-separated NVK_EXTRA_PATCHES names in nvk/"
         required: false
-        default: "nvk-nak-opt-caps nvk-nak-sparse-liveness"
+        default: "nvk-nak-opt-caps nvk-nak-sparse-liveness nvk-nak-to-cssa-opt"
       floor:
         description: "macOS deployment floor (NVK_FLOOR)"
         required: false
@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 60
     env:
       NVK_FLOOR: ${{ inputs.floor || '15.0' }}
-      NVK_EXTRA_PATCHES: ${{ inputs.extra_patches || 'nvk-nak-opt-caps nvk-nak-sparse-liveness' }}
+      NVK_EXTRA_PATCHES: ${{ inputs.extra_patches || 'nvk-nak-opt-caps nvk-nak-sparse-liveness nvk-nak-to-cssa-opt' }}
       NVK_JOBS: "4"
 
     steps:
